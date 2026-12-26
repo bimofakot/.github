@@ -1,0 +1,125 @@
+name: Reusable Android App CI
+
+on:
+  workflow_call:
+    inputs:
+      java-version:
+        description: "Versi JDK Temurin untuk runner CI"
+        type: string
+        required: false
+        default: "21"
+      run-ktlint:
+        description: "Jalankan task :app:ktlintCheck"
+        type: boolean
+        required: false
+        default: false
+      run-detekt:
+        description: "Jalankan task :app:detekt"
+        type: boolean
+        required: false
+        default: false
+      run-lint:
+        description: "Jalankan task :app:lintDebug"
+        type: boolean
+        required: false
+        default: true
+      run-unit-test:
+        description: "Jalankan task :app:testDebugUnitTest"
+        type: boolean
+        required: false
+        default: true
+      build-debug:
+        description: "Jalankan task :app:assembleDebug"
+        type: boolean
+        required: false
+        default: true
+      timeout-minutes:
+        description: "Batas waktu eksekusi job (menit)"
+        type: number
+        required: false
+        default: 20
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: CI Android App
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+
+    steps:
+      - name: Checkout repositori
+        uses: actions/checkout@v7
+
+      - name: Setup JDK (Temurin)
+        uses: actions/setup-java@v6
+        with:
+          distribution: "temurin"
+          java-version: ${{ inputs.java-version }}
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          add-job-summary: never
+
+      - name: Siapkan direktori log & gradlew
+        run: |
+          chmod +x ./gradlew
+          mkdir -p "$RUNNER_TEMP/ci-logs"
+
+      - name: Jalankan pemeriksaan Gradle
+        id: gradle_checks
+        env:
+          RUN_KTLINT: ${{ inputs.run-ktlint }}
+          RUN_DETEKT: ${{ inputs.run-detekt }}
+          RUN_LINT: ${{ inputs.run-lint }}
+          RUN_UNIT_TEST: ${{ inputs.run-unit-test }}
+          BUILD_DEBUG: ${{ inputs.build-debug }}
+        run: |
+          set -o pipefail
+          LOG_FILE="$RUNNER_TEMP/ci-logs/gradle-build.log"
+          TASKS=()
+
+          if [ "$RUN_KTLINT" = "true" ]; then TASKS+=(":app:ktlintCheck"); fi
+          if [ "$RUN_DETEKT" = "true" ]; then TASKS+=(":app:detekt"); fi
+          if [ "$RUN_LINT" = "true" ]; then TASKS+=(":app:lintDebug"); fi
+          if [ "$RUN_UNIT_TEST" = "true" ]; then TASKS+=(":app:testDebugUnitTest"); fi
+          if [ "$BUILD_DEBUG" = "true" ]; then TASKS+=(":app:assembleDebug"); fi
+
+          if [ ${#TASKS[@]} -eq 0 ]; then
+            echo "Tidak ada task Gradle yang diaktifkan."
+            exit 0
+          fi
+
+          echo "Menjalankan task: ${TASKS[*]}"
+          ./gradlew "${TASKS[@]}" --stacktrace 2>&1 | tee "$LOG_FILE"
+
+      - name: Ringkasan CI & Ekstraksi Warning Kompiler
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          LOG_FILE="$RUNNER_TEMP/ci-logs/gradle-build.log"
+          {
+            echo "## Ringkasan CI Android"
+            echo "- **Status:** \`$JOB_STATUS\`"
+            echo ""
+            if [ -f "$LOG_FILE" ]; then
+              WARNINGS=$(grep -E '^w: ' "$LOG_FILE" | sort -u || true)
+              if [ -n "$WARNINGS" ]; then
+                COUNT=$(echo "$WARNINGS" | wc -l | tr -d ' ')
+                echo "<details>"
+                echo "<summary>⚠️ Warning Kompiler (Non-Mendesak) — $COUNT baris</summary>"
+                echo ""
+                echo '```text'
+                echo "$WARNINGS"
+                echo '```'
+                echo "</details>"
+              else
+                echo "✅ Tidak ada warning kompiler (\`w:\`)."
+              fi
+            else
+              echo "_Log build tidak ditemukan._"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
