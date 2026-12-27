@@ -97,8 +97,8 @@ jobs:
             exit 1
           fi
 
-          if (( 10#$V_MAJOR < 1 || 10#$V_MAJOR > 2000 || 10#$V_MINOR > 99 || 10#$V_PATCH > 99 || 10#$V_BUILD > 99 )); then
-            echo "Rentang versi di luar batas (MAJOR 1..2000, MINOR/PATCH/BUILD 0..99): $V_MAJOR.$V_MINOR.$V_PATCH+$V_BUILD"
+          if (( 10#$V_MAJOR < 0 || 10#$V_MAJOR > 2000 || 10#$V_MINOR > 99 || 10#$V_PATCH > 99 || 10#$V_BUILD > 99 )); then
+            echo "Rentang versi di luar batas (MAJOR 0..2000, MINOR/PATCH/BUILD 0..99): $V_MAJOR.$V_MINOR.$V_PATCH+$V_BUILD"
             exit 1
           fi
 
