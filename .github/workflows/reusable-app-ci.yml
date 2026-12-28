@@ -146,7 +146,7 @@ jobs:
           UNIT_TEST_TASK: ${{ inputs.unit-test-task }}
         run: |
           set -o pipefail
-          ./gradlew "$UNIT_TEST_TASK" --continue --stacktrace 2>&1 \vert{} tee "$RUNNER_TEMP/ci-logs/unit-tests.log"
+          ./gradlew "$UNIT_TEST_TASK" --continue --stacktrace 2>&1 | tee "$RUNNER_TEMP/ci-logs/unit-tests.log"
 
       - name: Build Debug APK
         id: app-debug
@@ -161,7 +161,7 @@ jobs:
           ASSEMBLE_DEBUG_TASK: ${{ inputs.assemble-debug-task }}
         run: |
           set -o pipefail
-          ./gradlew "$ASSEMBLE_DEBUG_TASK" --stacktrace 2>&1 \vert{} tee "$RUNNER_TEMP/ci-logs/app-debug.log"
+          ./gradlew "$ASSEMBLE_DEBUG_TASK" --stacktrace 2>&1 | tee "$RUNNER_TEMP/ci-logs/app-debug.log"
 
       - name: Gagalkan job jika tahap pemeriksaan gagal
         if: >-
