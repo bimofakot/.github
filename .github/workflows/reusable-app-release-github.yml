@@ -113,6 +113,7 @@ jobs:
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
             echo "Tag $TAG sudah ada. Rilis dilewati."
             echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "skip_reason=Tag \`$TAG\` sudah ada di repositori." >> "$GITHUB_OUTPUT"
           else
             echo "Tag $TAG belum ada. Melanjutkan proses rilis."
             echo "should_release=true" >> "$GITHUB_OUTPUT"
@@ -125,7 +126,7 @@ jobs:
           distribution: "temurin"
           java-version: ${{ inputs.java-version }}
 
-      - name: Setup Gradle
+      - name: Setup Gradle (Cache + Validasi Wrapper)
         if: steps.version_check.outputs.should_release == 'true'
         uses: gradle/actions/setup-gradle@v6
         with:
@@ -138,10 +139,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/release-logs"
 
       - name: Jalankan Unit Test sebelum Build Release
+        id: unit_tests
         if: steps.version_check.outputs.should_release == 'true' && inputs.run-unit-test
         run: |
           set -o pipefail
-          ./gradlew :app:testDebugUnitTest --stacktrace 2>&1 | tee -a "$RUNNER_TEMP/release-logs/gradle.log"
+          ./gradlew :app:testDebugUnitTest --stacktrace 2>&1 | tee "$RUNNER_TEMP/release-logs/unit-tests.log"
 
       - name: Dekode keystore signing sementara
         if: steps.version_check.outputs.should_release == 'true'
@@ -157,6 +159,7 @@ jobs:
           chmod 600 "$KEYSTORE_PATH"
 
       - name: Build APK Release bertanda tangan
+        id: build_release
         if: steps.version_check.outputs.should_release == 'true'
         env:
           KEYSTORE_FILE: ${{ runner.temp }}/release-keystore.jks
@@ -166,14 +169,14 @@ jobs:
           RELEASE_TASK: ${{ inputs.gradle-release-task }}
         run: |
           set -o pipefail
-          ./gradlew "$RELEASE_TASK" --stacktrace 2>&1 | tee -a "$RUNNER_TEMP/release-logs/gradle.log"
+          ./gradlew "$RELEASE_TASK" --stacktrace 2>&1 | tee "$RUNNER_TEMP/release-logs/assemble-release.log"
 
       - name: Hapus keystore sementara
         if: always()
         run: |
           rm -f "$RUNNER_TEMP/release-keystore.jks"
 
-      - name: Siapkan aset rilis (APK, SHA256SUMS.txt, version.json)
+      - name: Siapkan aset rilis (APK, SHA256SUMS.txt, release_notes.md, version.json)
         id: assets
         if: steps.version_check.outputs.should_release == 'true'
         env:
@@ -181,6 +184,7 @@ jobs:
           APK_DIR: ${{ inputs.apk-search-dir }}
           GENERATE_VERSION_JSON: ${{ inputs.generate-version-json }}
           VERSION_TAG: ${{ steps.version_check.outputs.tag }}
+          VERSION_NUM: ${{ steps.version_check.outputs.version_name }}
           REPO_SLUG_INPUT: ${{ inputs.version-json-repo-slug }}
           DEFAULT_REPO: ${{ github.repository }}
         run: |
@@ -198,9 +202,36 @@ jobs:
           cp "$RAW_APK" "$OUT_DIR/$APK_NAME"
 
           (cd "$OUT_DIR" && sha256sum "$APK_NAME" > SHA256SUMS.txt)
+          SHA256_HASH=$(cut -d ' ' -f1 "$OUT_DIR/SHA256SUMS.txt")
           APK_SIZE=$(stat -c%s "$OUT_DIR/$APK_NAME")
+          APK_SIZE_MB=$(awk -v b="$APK_SIZE" 'BEGIN { printf "%.2f", b / (1024 * 1024) }')
           PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           REPO_SLUG="${REPO_SLUG_INPUT:-$DEFAULT_REPO}"
+
+          CHANGELOG_SECTION=""
+          if [ -f "CHANGELOG.md" ]; then
+            CHANGELOG_SECTION=$(awk -v ver="$VERSION_NUM" '
+              $0 ~ "^## \\[" ver "\\]" { found=1; next }
+              found && ($0 ~ "^## \\[" || $0 ~ "^---") { exit }
+              found { print }
+            ' CHANGELOG.md | sed -e '/./,$!d')
+          fi
+          if [ -z "$CHANGELOG_SECTION" ]; then
+            CHANGELOG_SECTION="Pembaruan ${APK_PREFIX} ${VERSION_TAG}."
+          fi
+
+          {
+            printf '%s\n' "$CHANGELOG_SECTION"
+            echo ""
+            echo "<details>"
+            echo "<summary>Verifikasi Keamanan (SHA-256)</summary>"
+            echo ""
+            echo "\`${APK_NAME}\`:"
+            echo "\`\`\`"
+            echo "$SHA256_HASH"
+            echo "\`\`\`"
+            echo "</details>"
+          } > "$OUT_DIR/release_notes.md"
 
           FILES_LIST="$OUT_DIR/$APK_NAME"$'\n'"$OUT_DIR/SHA256SUMS.txt"
 
@@ -209,8 +240,8 @@ jobs:
             SUMS_URL="https://github.com/${REPO_SLUG}/releases/download/${VERSION_TAG}/SHA256SUMS.txt"
             jq -n \
               --arg versionTag "$VERSION_TAG" \
-              --arg releaseTitle "Rilis ${VERSION_TAG}" \
-              --arg changelog "Pembaruan ${APK_PREFIX} ${VERSION_TAG}." \
+              --arg releaseTitle "${APK_PREFIX}${VERSION_TAG}" \
+              --arg changelog "$CHANGELOG_SECTION" \
               --arg publishedAt "$PUBLISHED_AT" \
               --arg apkName "$APK_NAME" \
               --arg apkDownloadUrl "$APK_URL" \
@@ -230,6 +261,9 @@ jobs:
           fi
 
           echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_size_mb=$APK_SIZE_MB" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256_HASH" >> "$GITHUB_OUTPUT"
+          echo "notes_path=$OUT_DIR/release_notes.md" >> "$GITHUB_OUTPUT"
           {
             echo "files<<EOF"
             echo "$FILES_LIST"
@@ -237,45 +271,195 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Terbitkan GitHub Release
+        id: publish_release
         if: steps.version_check.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.version_check.outputs.tag }}
-          name: Rilis ${{ steps.version_check.outputs.tag }}
-          generate_release_notes: true
+          name: ${{ inputs.apk-name-prefix }}${{ steps.version_check.outputs.tag }}
+          generate_release_notes: false
+          body_path: ${{ steps.assets.outputs.notes_path }}
           files: ${{ steps.assets.outputs.files }}
 
-      - name: Ringkasan Rilis & Ekstraksi Warning Kompiler
-        if: always()
+      - name: Ringkasan Rilis (Dilewati)
+        if: success() && steps.version_check.outputs.should_release != 'true'
         env:
-          JOB_STATUS: ${{ job.status }}
-          SHOULD_RELEASE: ${{ steps.version_check.outputs.should_release }}
+          SKIP_REASON: ${{ steps.version_check.outputs.skip_reason }}
           VERSION_TAG: ${{ steps.version_check.outputs.tag }}
-          APK_NAME: ${{ steps.assets.outputs.apk_name }}
         run: |
-          LOG_FILE="$RUNNER_TEMP/release-logs/gradle.log"
           {
-            echo "## Ringkasan Rilis GitHub"
-            if [ "$SHOULD_RELEASE" = "false" ]; then
-              echo "- **Status:** ⏭️ Dilewati (tag \`$VERSION_TAG\` sudah ada)"
-            elif [ "$JOB_STATUS" = "success" ]; then
-              echo "- **Status:** ✅ Berhasil (\`$VERSION_TAG\`)"
-              echo "- **APK:** \`$APK_NAME\`"
-            else
-              echo "- **Status:** ❌ Gagal (\`$JOB_STATUS\`)"
-            fi
-            echo ""
-            if [ -f "$LOG_FILE" ]; then
-              WARNINGS=$(grep -E '^w: ' "$LOG_FILE" | sort -u || true)
-              if [ -n "$WARNINGS" ]; then
-                COUNT=$(echo "$WARNINGS" | wc -l | tr -d ' ')
-                echo "<details>"
-                echo "<summary>⚠️ Warning Kompiler (Non-Mendesak) — $COUNT baris</summary>"
-                echo ""
-                echo '```text'
-                echo "$WARNINGS"
-                echo '```'
-                echo "</details>"
-              fi
-            fi
+            echo "## ⏭️ Rilis Dilewati — \`${VERSION_TAG}\`"
+            echo "- **Alasan:** ${SKIP_REASON}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Ringkasan Rilis (Berhasil)
+        if: success() && steps.version_check.outputs.should_release == 'true'
+        env:
+          LOG_DIR: ${{ runner.temp }}/release-logs
+          REPO_NAME: ${{ github.repository }}
+          VERSION_TAG: ${{ steps.version_check.outputs.tag }}
+          APK_FILE: ${{ steps.assets.outputs.apk_name }}
+          APK_SIZE_MB: ${{ steps.assets.outputs.apk_size_mb }}
+          SHA256_HASH: ${{ steps.assets.outputs.sha256 }}
+          RUN_UNIT_TEST: ${{ inputs.run-unit-test }}
+          GENERATE_VERSION_JSON: ${{ inputs.generate-version-json }}
+          RELEASE_TASK: ${{ inputs.gradle-release-task }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import glob, os, xml.etree.ElementTree as ET
+
+          repo_name = os.environ["REPO_NAME"]
+          repo_short = repo_name.split("/")[-1]
+          ws_prefix = f"/home/runner/work/{repo_short}/{repo_short}/"
+
+          def clean_line(text):
+              return text.replace(f"file://{ws_prefix}", "").replace(ws_prefix, "").strip()
+
+          def collect_warnings(log_dir):
+              seen = set()
+              warnings = []
+              for log_name in ("unit-tests.log", "assemble-release.log"):
+                  log_path = os.path.join(log_dir, log_name)
+                  if not os.path.exists(log_path):
+                      continue
+                  with open(log_path, encoding="utf-8", errors="replace") as f:
+                      for raw in f:
+                          stripped = raw.strip()
+                          if stripped.startswith("w: "):
+                              cleaned = clean_line(stripped)
+                              if cleaned not in seen:
+                                  seen.add(cleaned)
+                                  warnings.append(cleaned)
+              return warnings
+
+          def read_junit(mod):
+              files = sorted(glob.glob(f"{mod}/build/test-results/**/TEST-*.xml", recursive=True))
+              if not files:
+                  return None
+              total = failures = errors = skipped = 0
+              for path in files:
+                  root = ET.parse(path).getroot()
+                  suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+                  for s in suites:
+                      total += int(s.attrib.get("tests", 0))
+                      failures += int(s.attrib.get("failures", 0))
+                      errors += int(s.attrib.get("errors", 0))
+                      skipped += int(s.attrib.get("skipped", 0))
+              return total, total - failures - errors - skipped, skipped
+
+          tag = os.environ["VERSION_TAG"]
+          rel_url = f"https://github.com/{repo_name}/releases/tag/{tag}"
+          assets_note = "`SHA256SUMS.txt` & `version.json` (8 field)" if os.environ["GENERATE_VERSION_JSON"] == "true" else "`SHA256SUMS.txt` (offline-only)"
+
+          lines = [
+              f"## ✅ Rilis Berhasil — `{tag}`",
+              f"- **Release:** [{tag}]({rel_url}) | **Run:** [Lihat log lengkap]({os.environ['RUN_URL']})",
+              "",
+              "| Tahap | Status | Detail |",
+              "| :--- | :--- | :--- |",
+          ]
+          if os.environ["RUN_UNIT_TEST"] == "true":
+              res = read_junit("app")
+              test_detail = "0 test" if res is None else f"**{res[1]}/{res[0]}** test lulus"
+              lines.append(f"| `:app:testDebugUnitTest` | ✅ Lulus | {test_detail} |")
+          lines.append(f"| `{os.environ['RELEASE_TASK']}` | ✅ Lulus | `{os.environ['APK_FILE']}` ({os.environ['APK_SIZE_MB']} MB) |")
+          lines.append(f"| GitHub Release | ✅ Terbit | {assets_note} |")
+          lines.extend(["", f"**SHA-256:** `{os.environ['SHA256_HASH']}`"])
+
+          warnings = collect_warnings(os.environ["LOG_DIR"])
+          if warnings:
+              shown = warnings[:30]
+              more_note = f"\n... (+{len(warnings) - len(shown)} warning lainnya di log)" if len(warnings) > len(shown) else ""
+              lines.extend([
+                  "",
+                  f"<details><summary>⚠️ Warning Kompiler — {len(warnings)} temuan (Pengingat Non-Mendesak)</summary>",
+                  "",
+                  "```text",
+                  f"Repo: {repo_name} | Tag: {tag} | Status: Rilis Berhasil",
+                  f"Run: {os.environ['RUN_URL']}",
+                  "Tipe: Warning Kompiler (Non-Mendesak)",
+                  *shown,
+                  "```" if not more_note else f"{more_note.lstrip()}\n```",
+                  "</details>",
+              ])
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Ringkasan Rilis & Panduan Debug (Gagal)
+        if: failure()
+        env:
+          STEP_TESTS: ${{ steps.unit_tests.outcome }}
+          STEP_BUILD: ${{ steps.build_release.outcome }}
+          STEP_PUBLISH: ${{ steps.publish_release.outcome }}
+          RELEASE_TASK: ${{ inputs.gradle-release-task }}
+          LOG_DIR: ${{ runner.temp }}/release-logs
+          REPO_NAME: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          VERSION_TAG: ${{ steps.version_check.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import glob, os, re, xml.etree.ElementTree as ET
+
+          badge = {"success": "✅ Lulus", "failure": "❌ Gagal", "skipped": "⏭️ Dilewati", "cancelled": "⚪ Dibatalkan", "": "⏭️ Dilewati"}
+          stages = [
+              ("unit-tests", ":app:testDebugUnitTest", os.environ["STEP_TESTS"], "unit-tests.log"),
+              ("build-release", os.environ["RELEASE_TASK"], os.environ["STEP_BUILD"], "assemble-release.log"),
+              ("publish-release", "GitHub Release", os.environ["STEP_PUBLISH"], ""),
+          ]
+          failed_stages = [s for s in stages if s[2] == "failure"]
+          repo_name = os.environ["REPO_NAME"]
+          repo_short = repo_name.split("/")[-1]
+          ws_prefix = f"/home/runner/work/{repo_short}/{repo_short}/"
+
+          def clean_line(text):
+              return text.replace(f"file://{ws_prefix}", "").replace(ws_prefix, "").strip()
+
+          lines = [
+              f"## ❌ Rilis Gagal — `{os.environ['VERSION_TAG'] or os.environ['REF_NAME']}`",
+              f"- **Branch:** `{os.environ['REF_NAME']}` | **Run:** [Lihat log lengkap]({os.environ['RUN_URL']})",
+              "",
+              "| Tahap | Status |",
+              "| :--- | :--- |",
+          ]
+          for _, label, outcome, _ in stages:
+              lines.append(f"| `{label}` | {badge.get(outcome, outcome)} |")
+
+          error_lines = []
+          for sid, _, _, log_name in failed_stages:
+              if not log_name:
+                  continue
+              log_path = os.path.join(os.environ["LOG_DIR"], log_name)
+              log_text = open(log_path, encoding="utf-8", errors="replace").read().splitlines() if os.path.exists(log_path) else []
+              if sid == "unit-tests":
+                  for xml_path in sorted(glob.glob("app/build/test-results/**/TEST-*.xml", recursive=True)):
+                      root = ET.parse(xml_path).getroot()
+                      for tc in root.findall(".//testcase"):
+                          err = tc.find("failure") or tc.find("error")
+                          if err is not None:
+                              msg = (err.attrib.get("message") or (err.text or "")).strip().splitlines()[:2]
+                              error_lines.append(f"{tc.attrib.get('classname')}.{tc.attrib.get('name')}: {' '.join(msg)}")
+                  if not error_lines:
+                      error_lines.extend(clean_line(l) for l in log_text if re.search(r"(^e: |FAILED|Caused by:)", l))
+              else:
+                  error_lines.extend(clean_line(l) for l in log_text if re.search(r"(^e: |ERROR:|FAILED|Caused by:)", l))
+
+          slabel = ", ".join(s[1] for s in failed_stages) if failed_stages else "Setup / Infra"
+          trimmed_error = "\n".join(error_lines[:40]) if error_lines else "(Cek log lengkap di GitHub Actions)"
+
+          lines.extend([
+              "",
+              "### 📋 Konteks Ringkas (Siap Copy-Paste ke Agent)",
+              "```text",
+              f"Repo: {repo_name} | Tag: {os.environ['VERSION_TAG']} | Gagal: {slabel}",
+              f"Run: {os.environ['RUN_URL']}",
+              trimmed_error,
+              "```",
+          ])
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
